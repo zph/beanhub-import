@@ -184,8 +184,17 @@ Action = ActionAddTxn | ActionDelTxn | ActionIgnore
 SimpleFileMatch = str | StrExactMatch | StrRegexMatch
 
 
+class HooksConfig(ImportBaseModel):
+    pre_import: str | None = None
+
+
+class HooksConfig(ImportBaseModel):
+    pre_import: str | None = None
+
+
 class InputConfigDetails(ImportBaseModel):
     extractor: str | None = None
+    hooks: HooksConfig | None = None
     default_file: str | None = None
     prepend_postings: list[PostingTemplate] | None = None
     # Deprecated, will be removed at some point, please use append_postings instead
