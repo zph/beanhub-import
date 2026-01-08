@@ -22,6 +22,7 @@ from beanhub_import.data_types import FilterOperator
 from beanhub_import.data_types import FiltersAdapter
 from beanhub_import.data_types import GeneratedPosting
 from beanhub_import.data_types import GeneratedTransaction
+from beanhub_import.data_types import HooksConfig
 from beanhub_import.data_types import ImportDoc
 from beanhub_import.data_types import ImportRule
 from beanhub_import.data_types import InputConfig
@@ -42,19 +43,25 @@ from beanhub_import.data_types import StrSuffixMatch
 from beanhub_import.data_types import TransactionTemplate
 from beanhub_import.data_types import TxnMatchVars
 from beanhub_import.data_types import UnprocessedTransaction
+from beanhub_import.processor import apply_pre_import_hook
 from beanhub_import.processor import eval_filter
 from beanhub_import.processor import expand_input_loops
 from beanhub_import.processor import extend_txn_match_rule
 from beanhub_import.processor import Filter
 from beanhub_import.processor import filter_transaction
+from beanhub_import.processor import load_module_extractor
+from beanhub_import.processor import load_pre_import_hook
 from beanhub_import.processor import match_file
 from beanhub_import.processor import match_str
 from beanhub_import.processor import match_transaction
 from beanhub_import.processor import match_transaction_with_vars
+from beanhub_import.processor import parse_extractor_uri
 from beanhub_import.processor import process_imports
 from beanhub_import.processor import process_transaction
 from beanhub_import.processor import render_input_config_match
 from beanhub_import.processor import RenderedInputConfig
+from beanhub_import.processor import validate_extractor_interface
+from beanhub_import.processor import validate_hook_interface
 from beanhub_import.processor import walk_dir_files
 from beanhub_import.templates import make_environment
 
@@ -81,6 +88,143 @@ def test_extend_txn_match_rule(field_types: dict, rule_payload: dict):
     ExtendedSimpleTxnMatchRule = extend_txn_match_rule(field_types=field_types)
     rule = ExtendedSimpleTxnMatchRule.model_validate(rule_payload)
     assert rule.model_dump(mode="json", exclude_unset=True) == rule_payload
+
+
+@pytest.mark.parametrize(
+    "uri, expected_type, expected_identifier",
+    [
+        ("mercury", "builtin", "mercury"),
+        ("chase_credit_card", "builtin", "chase_credit_card"),
+        ("module://my_pkg.CustomExtractor", "module", "my_pkg.CustomExtractor"),
+        ("module://pkg.subpkg.extractors.MyExtractor", "module", "pkg.subpkg.extractors.MyExtractor"),
+    ],
+)
+def test_parse_extractor_uri(uri, expected_type, expected_identifier):
+    uri_type, identifier = parse_extractor_uri(uri)
+    assert uri_type == expected_type
+    assert identifier == expected_identifier
+
+
+class MockModuleExtractor:
+    """Mock extractor for testing."""
+
+    DEFAULT_IMPORT_ID = "test-{{ date }}"
+
+    def __init__(self, input_file):
+        self.input_file = input_file
+        self.filename = getattr(input_file, "name", "test.csv")
+
+    def __call__(self):
+        yield Transaction(
+            extractor="mock",
+            file=self.filename,
+            lineno=1,
+            desc="Test",
+            date=datetime.date(2024, 1, 1),
+            amount=decimal.Decimal("100.00"),
+            currency="USD",
+        )
+
+
+def test_validate_extractor_interface_not_a_class():
+    not_a_class = lambda x: None
+    with pytest.raises(ValueError, match="is not a class"):
+        validate_extractor_interface(not_a_class, "test.path")
+
+
+def test_validate_extractor_interface_missing_call():
+    class NoCallMethod:
+        def __init__(self, f):
+            pass
+
+    with pytest.raises(ValueError, match="must be callable"):
+        validate_extractor_interface(NoCallMethod, "test.NoCallMethod")
+
+
+def test_validate_extractor_interface_success():
+    validate_extractor_interface(MockModuleExtractor, "test.Mock")
+
+
+def test_load_module_extractor_success(monkeypatch):
+    mock_module = type("module", (), {"CustomExtractor": MockModuleExtractor})
+    monkeypatch.setattr("importlib.import_module", lambda x: mock_module)
+
+    extractor_cls = load_module_extractor("pkg.CustomExtractor")
+    assert extractor_cls == MockModuleExtractor
+
+
+def test_load_module_extractor_import_error():
+    with pytest.raises(ImportError, match="Failed to import module"):
+        load_module_extractor("nonexistent_module.Extractor")
+
+
+def test_load_module_extractor_attribute_error(monkeypatch):
+    mock_module = type("module", (), {})
+    monkeypatch.setattr("importlib.import_module", lambda x: mock_module)
+
+    with pytest.raises(AttributeError, match="has no attribute"):
+        load_module_extractor("pkg.NonexistentClass")
+
+
+def test_load_module_extractor_invalid_path():
+    with pytest.raises(ValueError, match="Invalid module path"):
+        load_module_extractor("NoClassName")
+
+
+def test_process_imports_with_module_extractor(tmp_path, monkeypatch):
+    csv_file = tmp_path / "test.csv"
+    csv_file.write_text("date,amount\n2024-01-01,100.00")
+
+    mock_module = type("module", (), {"TestExtractor": MockModuleExtractor})
+    monkeypatch.setattr("importlib.import_module", lambda x: mock_module)
+
+    import_doc = ImportDoc(
+        inputs=[
+            InputConfig(
+                match="*.csv",
+                config=InputConfigDetails(
+                    extractor="module://test_pkg.TestExtractor",
+                    default_file="output.bean",
+                ),
+            )
+        ],
+        imports=[
+            ImportRule(
+                match=SimpleTxnMatchRule(extractor="mock"),
+                actions=[
+                    ActionAddTxn(
+                        file="output.bean",
+                        txn=TransactionTemplate(
+                            postings=[PostingTemplate(account="Assets:Bank")]
+                        ),
+                    )
+                ],
+            )
+        ],
+    )
+
+    results = list(process_imports(import_doc, tmp_path))
+    assert len(results) > 0
+
+
+def test_process_imports_module_extractor_import_failure(tmp_path):
+    csv_file = tmp_path / "test.csv"
+    csv_file.write_text("test")
+
+    import_doc = ImportDoc(
+        inputs=[
+            InputConfig(
+                match="*.csv",
+                config=InputConfigDetails(
+                    extractor="module://nonexistent.Extractor",
+                ),
+            )
+        ],
+        imports=[],
+    )
+
+    with pytest.raises(ValueError, match="Failed to load module extractor"):
+        list(process_imports(import_doc, tmp_path))
 
 
 @pytest.mark.parametrize(
@@ -2371,3 +2515,301 @@ def test_process_imports(
         payload = yaml.safe_load(fo)
     doc = ImportDoc.model_validate(payload)
     assert list(process_imports(import_doc=doc, input_dir=folder_path)) == expected
+
+
+class MockPreImportHook:
+    """Mock hook that adds a tag to transactions."""
+
+    def __init__(self, txn: Transaction):
+        self.txn = txn
+
+    def __call__(self) -> Transaction:
+        return Transaction(
+            extractor=self.txn.extractor,
+            file=self.txn.file,
+            lineno=self.txn.lineno,
+            date=self.txn.date,
+            amount=self.txn.amount,
+            currency=self.txn.currency,
+            desc=f"[HOOKED] {self.txn.desc}",
+            extra={"hook_tag": "processed-by-hook"},
+        )
+
+
+class MockHookModifiesAccount:
+    """Mock hook that changes the source_account based on description."""
+
+    def __init__(self, txn: Transaction):
+        self.txn = txn
+
+    def __call__(self) -> Transaction:
+        new_account = None
+        if "groceries" in (self.txn.desc or "").lower():
+            new_account = "Expenses:Food:Groceries"
+        elif "rent" in (self.txn.desc or "").lower():
+            new_account = "Expenses:Housing:Rent"
+        else:
+            new_account = self.txn.source_account
+        return Transaction(
+            extractor=self.txn.extractor,
+            file=self.txn.file,
+            lineno=self.txn.lineno,
+            date=self.txn.date,
+            amount=self.txn.amount,
+            currency=self.txn.currency,
+            desc=self.txn.desc,
+            source_account=new_account,
+        )
+
+
+class MockHookRaisesError:
+    """Mock hook that raises an error."""
+
+    def __init__(self, txn: Transaction):
+        self.txn = txn
+
+    def __call__(self) -> Transaction:
+        raise ValueError("Hook error: simulated failure")
+
+
+class MockHookReturnsNone:
+    """Mock hook that returns None (invalid)."""
+
+    def __init__(self, txn: Transaction):
+        self.txn = txn
+
+    def __call__(self) -> None:
+        return None
+
+
+def test_validate_hook_interface_not_a_class():
+    not_a_class = lambda x: None
+    with pytest.raises(ValueError, match="is not a class"):
+        from beanhub_import.processor import validate_hook_interface
+
+        validate_hook_interface(not_a_class, "test.path")
+
+
+def test_validate_hook_interface_missing_call():
+    class NoCallMethod:
+        def __init__(self, f):
+            pass
+
+    with pytest.raises(ValueError, match="must be callable"):
+        from beanhub_import.processor import validate_hook_interface
+
+        validate_hook_interface(NoCallMethod, "test.NoCallMethod")
+
+
+def test_validate_hook_interface_success():
+    from beanhub_import.processor import validate_hook_interface
+
+    validate_hook_interface(MockPreImportHook, "test.Mock")
+
+
+def test_load_pre_import_hook_success(monkeypatch):
+    from beanhub_import.processor import load_pre_import_hook
+
+    mock_module = type("module", (), {"PreImportHook": MockPreImportHook})
+    monkeypatch.setattr("importlib.import_module", lambda x: mock_module)
+
+    hook_cls = load_pre_import_hook("pkg.PreImportHook")
+    assert hook_cls == MockPreImportHook
+
+
+def test_load_pre_import_hook_import_error():
+    from beanhub_import.processor import load_pre_import_hook
+
+    with pytest.raises(ImportError, match="Failed to import module"):
+        load_pre_import_hook("nonexistent_module.Hook")
+
+
+def test_load_pre_import_hook_attribute_error(monkeypatch):
+    from beanhub_import.processor import load_pre_import_hook
+
+    mock_module = type("module", (), {})
+    monkeypatch.setattr("importlib.import_module", lambda x: mock_module)
+
+    with pytest.raises(AttributeError, match="has no attribute"):
+        load_pre_import_hook("pkg.NonexistentClass")
+
+
+def test_load_pre_import_hook_invalid_path():
+    from beanhub_import.processor import load_pre_import_hook
+
+    with pytest.raises(ValueError, match="Invalid module path"):
+        load_pre_import_hook("NoClassName")
+
+
+def test_apply_pre_import_hook_success():
+    txn = Transaction(
+        extractor="test",
+        file="test.csv",
+        lineno=1,
+        date=datetime.date(2024, 1, 1),
+        amount=decimal.Decimal("100.00"),
+        currency="USD",
+        desc="Original description",
+    )
+
+    result = apply_pre_import_hook(txn, MockPreImportHook)
+
+    assert isinstance(result, Transaction)
+    assert result.desc == "[HOOKED] Original description"
+    assert result.extra == {"hook_tag": "processed-by-hook"}
+
+
+def test_apply_pre_import_hook_returns_none():
+    from beanhub_import.processor import apply_pre_import_hook
+
+    txn = Transaction(
+        extractor="test",
+        file="test.csv",
+        lineno=1,
+        date=datetime.date(2024, 1, 1),
+        amount=decimal.Decimal("100.00"),
+        currency="USD",
+    )
+
+    with pytest.raises(ValueError, match="must return a Transaction"):
+        apply_pre_import_hook(txn, MockHookReturnsNone)
+
+
+def test_process_imports_with_pre_import_hook(tmp_path, monkeypatch):
+    from beanhub_import.processor import load_pre_import_hook, apply_pre_import_hook
+
+    csv_file = tmp_path / "test.csv"
+    csv_file.write_text("date,amount,desc\n2024-01-01,100.00,Test transaction")
+
+    mock_module = type(
+        "module", (), {"TestHook": MockPreImportHook, "TestExtractor": MockModuleExtractor}
+    )
+    monkeypatch.setattr("importlib.import_module", lambda x: mock_module)
+
+    import_doc = ImportDoc(
+        inputs=[
+            InputConfig(
+                match="*.csv",
+                config=InputConfigDetails(
+                    extractor="module://test_pkg.TestExtractor",
+                    hooks=HooksConfig(pre_import="module://test_pkg.TestHook"),
+                    default_file="output.bean",
+                ),
+            )
+        ],
+        imports=[
+            ImportRule(
+                match=SimpleTxnMatchRule(extractor="mock"),
+                actions=[
+                    ActionAddTxn(
+                        file="output.bean",
+                        txn=TransactionTemplate(
+                            postings=[PostingTemplate(account="Assets:Bank")]
+                        ),
+                    )
+                ],
+            )
+        ],
+    )
+
+    results = list(process_imports(import_doc, tmp_path))
+    assert len(results) > 0
+    result = results[0]
+    assert isinstance(result, GeneratedTransaction)
+    assert "[HOOKED]" in result.narration
+
+
+def test_process_imports_hook_error_propagates(tmp_path, monkeypatch):
+    csv_file = tmp_path / "test.csv"
+    csv_file.write_text("date,amount\n2024-01-01,100.00")
+
+    mock_module = type(
+        "module",
+        (),
+        {"FailingHook": MockHookRaisesError, "TestExtractor": MockModuleExtractor},
+    )
+    monkeypatch.setattr("importlib.import_module", lambda x: mock_module)
+
+    import_doc = ImportDoc(
+        inputs=[
+            InputConfig(
+                match="*.csv",
+                config=InputConfigDetails(
+                    extractor="module://test_pkg.TestExtractor",
+                    hooks=HooksConfig(pre_import="module://test_pkg.FailingHook"),
+                ),
+            )
+        ],
+        imports=[],
+    )
+
+    with pytest.raises(ValueError, match="Hook error"):
+        list(process_imports(import_doc, tmp_path))
+
+
+def test_process_imports_hook_classifies_transaction(tmp_path, monkeypatch):
+    csv_file = tmp_path / "test.csv"
+    csv_file.write_text("date,amount,desc\n2024-01-01,100.00,groceries at store")
+
+    class LocalMockHook:
+        def __init__(self, txn: Transaction):
+            self.txn = txn
+
+        def __call__(self) -> Transaction:
+            new_account = None
+            # MockModuleExtractor returns desc="Test"
+            if "Test" in (self.txn.desc or ""):
+                new_account = "Expenses:Food:Groceries"
+            else:
+                new_account = self.txn.source_account
+            return Transaction(
+                extractor=self.txn.extractor,
+                file=self.txn.file,
+                lineno=self.txn.lineno,
+                date=self.txn.date,
+                amount=self.txn.amount,
+                currency=self.txn.currency,
+                desc=self.txn.desc,
+                source_account=new_account,
+            )
+
+    mock_module = type(
+        "module",
+        (),
+        {"ClassifierHook": LocalMockHook, "TestExtractor": MockModuleExtractor},
+    )
+    monkeypatch.setattr("importlib.import_module", lambda x: mock_module)
+
+    import_doc = ImportDoc(
+        inputs=[
+            InputConfig(
+                match="*.csv",
+                config=InputConfigDetails(
+                    extractor="module://test_pkg.TestExtractor",
+                    hooks=HooksConfig(pre_import="module://test_pkg.ClassifierHook"),
+                    default_file="output.bean",
+                ),
+            )
+        ],
+        imports=[
+            ImportRule(
+                match=SimpleTxnMatchRule(
+                    source_account=StrExactMatch(equals="Expenses:Food:Groceries")
+                ),
+                actions=[
+                    ActionAddTxn(
+                        file="output.bean",
+                        txn=TransactionTemplate(
+                            postings=[PostingTemplate(account="{{ source_account }}")]
+                        ),
+                    )
+                ],
+            )
+        ],
+    )
+
+    results = list(process_imports(import_doc, tmp_path))
+    assert len(results) > 0
+    result = results[0]
+    assert isinstance(result, GeneratedTransaction)
+    assert result.postings[0].account == "Expenses:Food:Groceries"
